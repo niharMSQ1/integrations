@@ -3,9 +3,8 @@
 .env.*
 !.env.example
 
-# Local-only files under gitignored/ (generator script is tracked — see exception)
-gitignored/**
-!gitignored/generate_models.py
+# Local-only (e.g. generate_models.py — not committed)
+gitignored/
 
 # Bytecode and interpreter
 __pycache__/
