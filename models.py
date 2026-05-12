@@ -1,9 +1,3 @@
-"""SQLAlchemy ORM models (auto-generated; do not edit by hand).
-
-Regenerate:
-
-    python gitignored/generate_models.py
-"""
 from typing import Optional
 import datetime
 import uuid
