@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
+from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
 
@@ -27,8 +28,13 @@ class Settings:
 
     @property
     def sqlalchemy_url(self) -> str:
+        # User and password must be URL-encoded so that special characters
+        # (notably '@', ':', '/', '%', '#') are not interpreted as URL syntax
+        # by SQLAlchemy's connection string parser.
+        user = quote_plus(self.DB_USER)
+        password = quote_plus(self.DB_PASSWORD)
         return (
-            f"postgresql+psycopg2://{self.DB_USER}:{self.DB_PASSWORD}"
+            f"postgresql+psycopg2://{user}:{password}"
             f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
         )
 

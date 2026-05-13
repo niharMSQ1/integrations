@@ -1,20 +1,21 @@
-"""Business logic for POST /api/v1/integrations/jenkins/configure.
+"""Business logic shared by every /api/v1/integrations/<tool>/configure endpoint.
 
-Pipeline:
+Pipeline (identical for every tool):
     1. Resolve organisation (by org_id, falling back to domain_name).
-    2. Validate the master_tools row (must be Jenkins + active).
-    3. Validate the supplied configuration_data against master_tools.configuration_keys.
-    4. Test the Jenkins connection.
-    5. Encrypt secret keys + UPSERT into tool_integrations.
-    6. Hand back the integration_id so the caller can provision evidence and
-       queue the background sync.
+    2. Validate the master_tools row (must exist, be active, name must match
+       the tool the endpoint expects).
+    3. Validate configuration_data against master_tools.configuration_keys.
+    4. Test the live connection to the tool (caller supplies the test fn).
+    5. Encrypt secret-flagged keys + UPSERT tool_integrations.
+    6. Return the integration + supporting context so the route can provision
+       evidence and queue the background sync.
 """
 
 from __future__ import annotations
 
 import datetime
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -22,9 +23,17 @@ from sqlalchemy.orm import Session
 from core.errors import AppError
 from core.security import encrypt_secret, is_encrypted_envelope
 from models import MasterTools, Organizations, ToolIntegrations
-from services.jenkins.connection import test_connection
+from services.jenkins.connection import test_connection as test_jenkins_connection
+from services.crowdstrike_falcon.connection import (
+    test_connection as test_crowdstrike_falcon_connection,
+)
 
+# ----- Tool-name constants used to guard each /configure endpoint -----------
 JENKINS_TOOL_NAME = "jenkins"
+CROWDSTRIKE_FALCON_TOOL_NAME = "crowdstrike falcon"
+
+# Fallback used when master_tools.configuration_keys is empty. Tool-specific
+# configure functions can pass their own default to configure_tool_integration.
 DEFAULT_REQUIRED_KEYS: list[dict[str, Any]] = [
     {"key": "base_url", "required": True, "secret": False},
     {"key": "username", "required": True, "secret": False},
@@ -32,6 +41,9 @@ DEFAULT_REQUIRED_KEYS: list[dict[str, Any]] = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Organisation + master_tool lookup
+# ---------------------------------------------------------------------------
 def resolve_organization(
     session: Session,
     *,
@@ -63,44 +75,63 @@ def resolve_organization(
     return org
 
 
-def load_jenkins_master_tool(session: Session, tool_id: uuid.UUID) -> MasterTools:
+def load_master_tool(
+    session: Session,
+    *,
+    tool_id: uuid.UUID,
+    expected_name: str,
+) -> MasterTools:
+    """Look up a master_tools row and enforce active + name guards."""
     tool = session.get(MasterTools, tool_id)
     if tool is None:
         raise AppError(404, "master_tool_not_found", f"No master_tool with id={tool_id}.")
     if not tool.is_active:
         raise AppError(409, "master_tool_inactive", f"master_tool {tool_id} is not active.")
-    if not tool.name or tool.name.strip().lower() != JENKINS_TOOL_NAME:
+    if not tool.name or tool.name.strip().lower() != expected_name.strip().lower():
         raise AppError(
             409,
             "master_tool_mismatch",
-            f"master_tool {tool_id} is not Jenkins (got name={tool.name!r}).",
+            f"master_tool {tool_id} is not {expected_name!r} (got name={tool.name!r}).",
         )
     return tool
 
 
-def _coerce_config_keys(raw: Any) -> list[dict[str, Any]]:
+# Back-compat alias - older code references load_jenkins_master_tool.
+def load_jenkins_master_tool(session: Session, tool_id: uuid.UUID) -> MasterTools:
+    return load_master_tool(session, tool_id=tool_id, expected_name=JENKINS_TOOL_NAME)
+
+
+# ---------------------------------------------------------------------------
+# configuration_data validation + secret encryption
+# ---------------------------------------------------------------------------
+def _coerce_config_keys(
+    raw: Any,
+    fallback: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Normalise master_tools.configuration_keys into a list of dicts.
 
     Accepted shapes:
         * ``[{"key": "...", "required": True, "secret": False}, ...]`` (preferred)
         * ``{"base_url": {"required": True, "secret": False}, ...}``
-        * ``None`` / empty -> fall back to DEFAULT_REQUIRED_KEYS.
+        * ``None`` / empty -> ``fallback``.
     """
     if not raw:
-        return DEFAULT_REQUIRED_KEYS
+        return fallback
     if isinstance(raw, list):
         return [item for item in raw if isinstance(item, dict) and item.get("key")]
     if isinstance(raw, dict):
         return [{"key": k, **(v if isinstance(v, dict) else {})} for k, v in raw.items()]
-    return DEFAULT_REQUIRED_KEYS
+    return fallback
 
 
 def validate_configuration_data(
     configuration_keys: Any,
     configuration_data: dict[str, Any],
+    *,
+    fallback: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Ensure every required key is present and non-empty. Returns the normalised schema."""
-    schema = _coerce_config_keys(configuration_keys)
+    schema = _coerce_config_keys(configuration_keys, fallback or DEFAULT_REQUIRED_KEYS)
     missing: list[str] = []
     for spec in schema:
         if not spec.get("required"):
@@ -134,6 +165,9 @@ def _encrypt_secrets(
     return encrypted
 
 
+# ---------------------------------------------------------------------------
+# Persist into tool_integrations (upsert by org + master_tool)
+# ---------------------------------------------------------------------------
 def upsert_tool_integration(
     session: Session,
     *,
@@ -143,7 +177,6 @@ def upsert_tool_integration(
     configuration_data: dict[str, Any],
     schema: list[dict[str, Any]],
 ) -> ToolIntegrations:
-    """Insert or update the tool_integrations row for (org, master_tool)."""
     existing = session.execute(
         select(ToolIntegrations).where(
             ToolIntegrations.organization_id == organization_id,
@@ -177,20 +210,29 @@ def upsert_tool_integration(
     return integration
 
 
-def configure_jenkins(
+# ---------------------------------------------------------------------------
+# The shared pipeline
+# ---------------------------------------------------------------------------
+def configure_tool_integration(
     session: Session,
     *,
+    expected_tool_name: str,
+    test_connection_fn: Callable[[dict[str, Any]], Any],
     org_id: uuid.UUID | None,
     user_id: uuid.UUID,
     tool_id: uuid.UUID,
     domain_name: str | None,
     configuration_data: dict[str, Any],
+    fallback_required_keys: list[dict[str, Any]] | None = None,
 ) -> tuple[ToolIntegrations, Organizations, MasterTools, list[dict[str, Any]]]:
-    """Full /configure pipeline. Returns the integration + supporting context."""
     organization = resolve_organization(session, org_id=org_id, domain_name=domain_name)
-    master_tool = load_jenkins_master_tool(session, tool_id=tool_id)
-    schema = validate_configuration_data(master_tool.configuration_keys, configuration_data)
-    test_connection(configuration_data)
+    master_tool = load_master_tool(session, tool_id=tool_id, expected_name=expected_tool_name)
+    schema = validate_configuration_data(
+        master_tool.configuration_keys,
+        configuration_data,
+        fallback=fallback_required_keys,
+    )
+    test_connection_fn(configuration_data)
     integration = upsert_tool_integration(
         session,
         organization_id=organization.id,
@@ -200,3 +242,58 @@ def configure_jenkins(
         schema=schema,
     )
     return integration, organization, master_tool, schema
+
+
+# ---------------------------------------------------------------------------
+# Per-tool wrappers (one per tool)
+# ---------------------------------------------------------------------------
+def configure_jenkins(
+    session: Session,
+    *,
+    org_id: uuid.UUID | None,
+    user_id: uuid.UUID,
+    tool_id: uuid.UUID,
+    domain_name: str | None,
+    configuration_data: dict[str, Any],
+) -> tuple[ToolIntegrations, Organizations, MasterTools, list[dict[str, Any]]]:
+    return configure_tool_integration(
+        session,
+        expected_tool_name=JENKINS_TOOL_NAME,
+        test_connection_fn=test_jenkins_connection,
+        org_id=org_id,
+        user_id=user_id,
+        tool_id=tool_id,
+        domain_name=domain_name,
+        configuration_data=configuration_data,
+        fallback_required_keys=[
+            {"key": "base_url", "required": True, "secret": False},
+            {"key": "username", "required": True, "secret": False},
+            {"key": "api_token", "required": True, "secret": True},
+        ],
+    )
+
+
+def configure_crowdstrike_falcon(
+    session: Session,
+    *,
+    org_id: uuid.UUID | None,
+    user_id: uuid.UUID,
+    tool_id: uuid.UUID,
+    domain_name: str | None,
+    configuration_data: dict[str, Any],
+) -> tuple[ToolIntegrations, Organizations, MasterTools, list[dict[str, Any]]]:
+    return configure_tool_integration(
+        session,
+        expected_tool_name=CROWDSTRIKE_FALCON_TOOL_NAME,
+        test_connection_fn=test_crowdstrike_falcon_connection,
+        org_id=org_id,
+        user_id=user_id,
+        tool_id=tool_id,
+        domain_name=domain_name,
+        configuration_data=configuration_data,
+        fallback_required_keys=[
+            {"key": "base_url", "required": True, "secret": False},
+            {"key": "client_id", "required": True, "secret": False},
+            {"key": "client_secret", "required": True, "secret": True},
+        ],
+    )

@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.requests import Request
 
+from api.v1.integrations.crowdstrike_falcon import router as crowdstrike_falcon_router
 from api.v1.integrations.jenkins import router as jenkins_router
 from core.errors import AppError, app_error_handler
 
@@ -47,3 +48,4 @@ def health() -> dict[str, str]:
 
 
 app.include_router(jenkins_router)
+app.include_router(crowdstrike_falcon_router)
