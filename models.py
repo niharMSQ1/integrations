@@ -185,13 +185,10 @@ class EvidenceMasters(Base):
     __tablename__ = 'evidence_masters'
     __table_args__ = (
         PrimaryKeyConstraint('id', name='evidence_masters_pkey'),
-        UniqueConstraint('code', name='evidence_masters_code_unique'),
-        Index('evidence_masters_code_index', 'code'),
         Index('evidence_masters_name_index', 'name')
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
-    code: Mapped[str] = mapped_column(String(50), nullable=False)
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[Optional[datetime.datetime]] = mapped_column(TIMESTAMP(precision=0))
